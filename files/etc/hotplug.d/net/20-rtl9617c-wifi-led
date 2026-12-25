@@ -1,0 +1,10 @@
+#!/bin/sh
+# Re-bind the Wi-Fi netdev LEDs when a WLAN interface appears or goes away.
+# LED_PON / LED_LOS are owned by pon-omcid / pon-oamd and are not touched here.
+
+case "$ACTION" in
+	add|remove)
+		[ -x /usr/bin/ucode ] && [ -r /usr/share/rtl9617c/pon-leds.uc ] &&
+			/usr/bin/ucode /usr/share/rtl9617c/pon-leds.uc >/dev/null 2>&1
+		;;
+esac

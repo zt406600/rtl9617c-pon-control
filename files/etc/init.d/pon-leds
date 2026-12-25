@@ -1,19 +1,15 @@
 #!/bin/sh /etc/rc.common
 # SPDX-License-Identifier: GPL-2.0-only
 START=96
-USE_PROCD=1
 
-# The panel lamps and the PON state lamp are driven from user space by
-# /usr/share/rtl9617c/pon-leds.uc, which polls the PON driver's led_state and sets
-# LED_LOS / LED_PON. Start it unconditionally: a missing helper must not take
-# the whole service down, or both lamps stay dark forever.
+# LED_PON / LED_LOS are driven directly by pon-omcid (ITU) or pon-oamd (EPON)
+# from the PON driver event device, so there is no resident LED helper and no
+# polling.  This service only binds the Wi-Fi netdev LEDs once at boot; new
+# WLAN interfaces are handled by /etc/hotplug.d/net/20-rtl9617c-wifi-led.
 #
 # /sys/devices/platform/leds/mode only exists when the board is bound to the
 # tianyi,pon-leds controller. This board's device tree uses the standard
-# gpio-leds binding, so that node is absent here. The old revision wrote to it
-# unconditionally and returned on failure, which silently prevented the ucode
-# helper from ever running (procd reported "active with no instances" and
-# neither LED_PON nor LED_LOS was driven). Treat it as optional.
+# gpio-leds binding, so that node is absent here. Treat it as optional.
 apply_led_mode() {
 	local mode node=/sys/devices/platform/leds/mode
 
@@ -23,14 +19,14 @@ apply_led_mode() {
 	printf '%s\n' "$mode" > "$node"
 }
 
-start_service() {
+boot() {
 	apply_led_mode
-	procd_open_instance
-	procd_set_param command /usr/bin/ucode /usr/share/rtl9617c/pon-leds.uc
-	procd_set_param stdout 1
-	procd_set_param stderr 1
-	procd_set_param respawn
-	procd_close_instance
+	[ -x /usr/bin/ucode ] && [ -r /usr/share/rtl9617c/pon-leds.uc ] &&
+		/usr/bin/ucode /usr/share/rtl9617c/pon-leds.uc >/dev/null 2>&1
+}
+
+start_service() {
+	boot
 }
 
 service_triggers() {
@@ -38,13 +34,9 @@ service_triggers() {
 }
 
 reload_service() {
-	apply_led_mode
+	boot
 }
 
 stop_service() {
-	local name
-	for name in LED_PON LED_LOS; do
-		printf 'none\n' > "/sys/class/leds/$name/trigger"
-		printf '0\n' > "/sys/class/leds/$name/brightness"
-	done
+	:
 }

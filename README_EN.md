@@ -22,7 +22,7 @@
 - **🔓 100% Open-Source Native Protocol Stack**: Zero reliance on proprietary Realtek SDK daemons or ISP binary blobs. Built cleanly in C11 + Rust (statically linked `librtl9617c_omci.a`) implementing EPON OAM and ITU-T G.988 OMCI natively.
 - **🌐 Verified 10G EPON (Asymmetric) & XG-PON Control**: One unified control plane drives both OAM and OMCI, automatically applying OLT registration and service provisioning from UCI (supported boards such as PT1500-H10 / H01 and TYFZA1 use 10G asymmetric laser heads physically supporting **10G EPON Asymmetric** and **XG-PON**; underlying protocol code remains extensible for other PON modes on compatible optics).
 - **🛡️ Complete ISP Identity & Authentication**: Built-in `pon-identity` supports LOID / Password, ITU-T Serial Number, ONU MAC, and CTC extended authentication (including SHA-256 verification) for major carrier OLTs.
-- **⚡ Lightweight LED & Interface Integration**: Ships with `pon-leds` (`ucode` optical/LOS/Internet LED state machine) and `89-rtl9617c-lan-ports` (deterministic LAN interface naming) with minimal RAM and CPU footprint.
+- **⚡ Lightweight LED & Interface Integration**: `LED_PON`/`LED_LOS` are driven directly from the PON driver event device inside `pon-omcid` (ITU) and `pon-oamd` (EPON), with no resident `ucode` polling loop; `pon-leds.uc` only binds Wi-Fi netdev LEDs at boot and on WLAN hotplug. Ships with `89-rtl9617c-lan-ports` (deterministic LAN interface naming) with minimal RAM and CPU footprint.
 - **📊 Full Visual Control Plane**: Pairs seamlessly with [luci-app-rtl9617c-pon](https://github.com/crysister/luci-app-rtl9617c-pon/blob/main/README_EN.md) for live BOSA optical DDMI telemetry, OAM/OMCI provisioning, and one-click diagnostics.
 
 ---
@@ -48,7 +48,7 @@ flowchart LR
     OAMD --> DRV["RTL9617C Kernel PON Driver<br/>4f5500000.pon"]
     OMCID --> DRV
     ID --> DRV
-    DRV --> STATUS["pon-status CLI &<br/>pon-leds.uc LEDs"]
+    DRV --> STATUS["pon-status CLI &<br/>PON LEDs (event-driven in daemons)"]
     DRV --> LUCI["luci-app-rtl9617c-pon<br/>Web Management UI"]
 ```
 
@@ -58,7 +58,7 @@ flowchart LR
 | **`pon-omcid`** | `/usr/sbin/pon-omcid` | XG-PON / ITU-T G.988 OMCI daemon backed by the open-source Rust `omci` library (MIB / Schema / Provisioning) |
 | **`pon-identity`** | `/usr/sbin/pon-identity` | ONU identity configurator (MAC, PON SN, LOID, and password digest injection) |
 | **`pon-status`** | `/usr/sbin/pon-status` | Fast CLI query tool for optical link state, activation stage, and BOSA temperature/power |
-| **`pon-leds.uc`** | `/usr/share/rtl9617c/pon-leds.uc` | Lightweight `ucode` LED controller tracking PON registration, RX LOS, and WAN link |
+| **`pon-leds.uc`** | `/usr/share/rtl9617c/pon-leds.uc` | One-shot Wi-Fi netdev LED binding (boot + `hotplug.d/net`), no polling; PON LEDs refreshed by the daemons on events |
 | **`89-rtl9617c-lan-ports`** | `/etc/uci-defaults/89-rtl9617c-lan-ports` | First-boot LAN port naming normalization |
 | **`90-rtl9617c-pon-mode`** | `/etc/uci-defaults/90-rtl9617c-pon-mode` | First-boot per-board line mode correction (Tianyi TYFCA1 only: `epon-d10g` → `gpon`, once) |
 

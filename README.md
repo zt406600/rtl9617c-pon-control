@@ -22,7 +22,7 @@
 - **🔓 彻底去闭源，纯开源原生协议栈**：不依赖 Realtek 闭源 SDK 或运营商专有守护进程，使用 C11 + Rust（静态链接 `librtl9617c_omci.a`）原生实现 EPON OAM 与 ITU-T G.988 OMCI 协议栈。
 - **🌐 10G EPON（非对称）与 XG-PON 实机适配**：一套控制面统一驱动 OAM 与 OMCI，按 UCI 配置自动下发 OLT 认证与业务流表（当前适配机型如 PT1500-H10 / H01、TYFZA1 受板载 10G 非对称激光头物理限制，实际支持 **10G EPON 非对称** 与 **XG-PON**；底层软件栈亦保留对其他标准 PON 模式的协议代码支持）。
 - **🛡️ 完整运营商身份与安全认证**：内置 `pon-identity` 支持 LOID / Password、ITU-T SN、ONU MAC 及 CTC 扩展鉴权（含 SHA-256 校验），适配电信 / 联通 / 移动等主流 OLT 局端。
-- **⚡ 零侵入网口规范化与 LED 联动**：附带 `pon-leds`（`ucode` 轻量化光口/LOS/互联网指示灯联动）与 `89-rtl9617c-lan-ports`（规范 LAN 口命名），极低内存与 CPU 占用。
+- **⚡ 零侵入网口规范化与 LED 联动**：`LED_PON`/`LED_LOS` 由 `pon-omcid`（ITU）与 `pon-oamd`（EPON）直接从 PON 驱动事件驱动，无常驻 `ucode` 轮询；`pon-leds.uc` 仅在开机与 WLAN 接口 hotplug 时绑定 Wi-Fi 网口灯。附带 `89-rtl9617c-lan-ports`（规范 LAN 口命名），极低内存与 CPU 占用。
 - **📊 实机可视化生态闭环**：配合 [luci-app-rtl9617c-pon](https://github.com/crysister/luci-app-rtl9617c-pon) 实现全中文 Web 光功率 DDMI 遥测、OAM/OMCI 认证配置与一键诊断。
 
 ---
@@ -48,7 +48,7 @@ flowchart LR
     OAMD --> DRV["RTL9617C 内核 PON 驱动<br/>4f5500000.pon"]
     OMCID --> DRV
     ID --> DRV
-    DRV --> STATUS["pon-status CLI &<br/>pon-leds.uc 指示灯"]
+    DRV --> STATUS["pon-status CLI &<br/>PON 指示灯（omcid/oamd 事件驱动）"]
     DRV --> LUCI["luci-app-rtl9617c-pon<br/>Web 可视化面板"]
 ```
 
@@ -58,7 +58,7 @@ flowchart LR
 | **`pon-omcid`** | `/usr/sbin/pon-omcid` | XG-PON / ITU-T G.988 OMCI 守护进程，底层集成开源 Rust `omci` 协议库（MIB / Schema / Provisioning） |
 | **`pon-identity`** | `/usr/sbin/pon-identity` | 光猫身份配置工具（ONU MAC、PON SN、LOID 与密码校验注入） |
 | **`pon-status`** | `/usr/sbin/pon-status` | 命令行光链路状态、注册阶段、BOSA 温度/光功率快速查询工具 |
-| **`pon-leds.uc`** | `/usr/share/rtl9617c/pon-leds.uc` | 轻量化 `ucode` 指示灯状态机，实时联动 PON 注册、LOS 失光与拨号灯效 |
+| **`pon-leds.uc`** | `/usr/share/rtl9617c/pon-leds.uc` | 一次性 Wi-Fi 网口灯绑定（开机 + `hotplug.d/net`），不轮询；PON 指示灯由守护进程按事件刷新 |
 | **`89-rtl9617c-lan-ports`** | `/etc/uci-defaults/89-rtl9617c-lan-ports` | 首次开机自动规范物理网口顺序与命名 |
 | **`90-rtl9617c-pon-mode`** | `/etc/uci-defaults/90-rtl9617c-pon-mode` | 首次开机按机型修正线路模式（目前仅天邑 TYFCA1：`epon-d10g` → `gpon`，只改一次） |
 

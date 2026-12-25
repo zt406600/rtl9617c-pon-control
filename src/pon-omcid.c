@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* OMCI transport and UCI identity for the native RTL9617C ITU backend. */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -21,6 +24,7 @@
 #include "pon-config.h"
 #include "pon-defaults.h"
 #include "pon-events.h"
+#include "pon-led.h"
 #include "pon-omci.h"
 
 #define PON_SYSFS "/sys/bus/platform/devices/4f5500000.pon/"
@@ -31,6 +35,13 @@
 #define PON_OMCI_MIB_SUMMARY_BYTES 512
 #define PON_OMCI_INTERFACE "pon-omci"
 #define PON_OMCI_POLL_MS 1000
+/* Pollable char device the PON driver wakes whenever data_path, led_state or
+ * the OMCI session view can have changed. */
+#define PON_OMCI_EVENT_DEVICE "/dev/pon-omci-event"
+/* Safety net for a wakeup the driver might not have delivered. */
+#define PON_OMCI_EVENT_TIMEOUT_MS 60000
+/* Counter-only status changes are coalesced to this interval. */
+#define PON_OMCI_PUBLISH_THROTTLE_MS 500
 #define PON_OMCI_TYPE_MASK 0x1f
 #define PON_OMCI_TYPE_SET 0x08
 #define PON_OMCI_TYPE_GET 0x09
@@ -248,6 +259,12 @@ struct omci_business {
 	uint8_t applied[PATH_BYTES];
 	int length, error;
 };
+
+static unsigned int business_path_count(const struct omci_business *business)
+{
+	return business->length >= 12 ?
+		business->applied[2] | (unsigned int)business->applied[3] << 8 : 0;
+}
 
 struct omci_observation {
 	unsigned long long mib_upload;
@@ -516,7 +533,9 @@ static unsigned long long omci_restarts(void)
 	return restarts;
 }
 
-static void publish_status_json(const struct omci_agent *agent,
+/* Render the JSON status document into a malloc'd buffer.  The caller owns the
+ * buffer; NULL means the daemon is not running or the write failed. */
+static char *render_status_json(const struct omci_agent *agent,
 	const struct omci_observation *observation, const char *starttime,
 	unsigned long long received, unsigned long long transmitted, unsigned long long invalid,
 	const struct omci_business *business, unsigned long long session,
@@ -530,11 +549,11 @@ static void publish_status_json(const struct omci_agent *agent,
 	char protocol[32] = "unknown", ploam_state[32], onu_id[32], omcc[32];
 	char omcc_onu_id[32], ploam_rx[32], ploam_tx[32], mic_errors[32];
 	char operstate[PON_OMCI_STARTTIME_BYTES] = "unknown";
-	char temporary[PON_OMCI_PATH_BYTES];
+	char *text = NULL;
+	size_t length = 0;
 	bool link_up;
 	struct timespec now;
 	FILE *stream;
-	int error = 0;
 
 	olt_present = rtl9617c_omci_olt_identity(agent, olt_vendor, sizeof(olt_vendor),
 	    olt_equipment, sizeof(olt_equipment), olt_version, sizeof(olt_version)) > 0;
@@ -558,7 +577,7 @@ static void publish_status_json(const struct omci_agent *agent,
 	if (!omcc_onu_id[0])
 		attribute_token(activation, "omcc_onu_id", omcc_onu_id, sizeof(omcc_onu_id));
 	if (!onu_id[0])
-		attribute_token(activation, "omcc_onu_id", onu_id, sizeof(onu_id));
+		attribute_token(mac, "omcc_onu_id", onu_id, sizeof(onu_id));
 	attribute_token(mac, "rx", ploam_rx, sizeof(ploam_rx));
 	attribute_token(mac, "tx", ploam_tx, sizeof(ploam_tx));
 	attribute_token(mac, "mic_errors", mic_errors, sizeof(mic_errors));
@@ -566,10 +585,9 @@ static void publish_status_json(const struct omci_agent *agent,
 		   operstate, sizeof(operstate));
 	link_up = if_nametoindex(PON_OMCI_INTERFACE) && strcmp(operstate, "down");
 	clock_gettime(CLOCK_BOOTTIME, &now);
-	snprintf(temporary, sizeof(temporary), "%s.%ld", PON_OMCI_STATUS_JSON, (long)getpid());
-	stream = open_private_temp(temporary);
+	stream = open_memstream(&text, &length);
 	if (!stream)
-		return;
+		return NULL;
 	if (fprintf(stream,
 		"{\"pid\":%ld,\"process_start\":", (long)getpid()) < 0 ||
 	    fputs_json_string(stream, starttime) < 0 ||
@@ -597,8 +615,7 @@ static void publish_status_json(const struct omci_agent *agent,
 		"\"restarts\":%llu,\"paths\":%u,\"paths_error\":%d,"
 		"\"session\":%llu,\"auth\":%u,\"last_auth\":%u,\"driver_state\":",
 		observation->mib_upload, observation->mib_upload_next, observation->avc,
-		observation->restarts,
-		business->length >= 12 ? business->applied[2] | (unsigned int)business->applied[3] << 8 : 0,
+		observation->restarts, business_path_count(business),
 		business->error, session, auth, last_auth) < 0 ||
 	    fputs_json_string(stream, state) < 0 ||
 	    fputs(",\"driver_activation\":", stream) == EOF ||
@@ -619,11 +636,16 @@ static void publish_status_json(const struct omci_agent *agent,
 	    fputs_json_string(stream, multicast_vlans[0] ? multicast_vlans : "-") < 0 ||
 	    fputs(",\"igmp_vlans\":", stream) == EOF ||
 	    fputs_json_string(stream, igmp_vlans[0] ? igmp_vlans : "-") < 0 ||
-	    fputs("}\n", stream) == EOF)
-		error = EIO;
-	if (fclose(stream) && !error) error = errno;
-	if (!error && rename(temporary, PON_OMCI_STATUS_JSON)) error = errno;
-	if (error) unlink(temporary);
+	    fputs("}\n", stream) == EOF) {
+		fclose(stream);
+		free(text);
+		return NULL;
+	}
+	if (fclose(stream)) {
+		free(text);
+		return NULL;
+	}
+	return text;
 }
 
 static int load_identity(struct omci_identity *identity)
@@ -738,18 +760,19 @@ static int read_starttime(char output[32])
 	return -EINVAL;
 }
 
-static int publish_status(const char *path, const char *starttime,
+/* Render /var/run/pon-omci (key=value lines) into a malloc'd buffer. */
+static char *render_status(const char *starttime,
 	unsigned long long received, unsigned long long transmitted, unsigned long long invalid,
 	const struct omci_business *business, unsigned long long session,
 	unsigned int auth, unsigned int last_auth, const struct omci_agent *agent)
 {
 	struct timespec now;
-	char temporary[512];
 	char olt_vendor[8] = "", olt_equipment[24] = "", olt_version[20] = "";
 	char unicast_vlans[128] = "", multicast_vlans[128] = "", igmp_vlans[128] = "";
 	int olt_present;
+	char *text = NULL;
+	size_t length = 0;
 	FILE *stream;
-	int error = 0;
 
 	/* ME 131 OLT-G is optional; the empty template yields no vendor ID. */
 	olt_present = rtl9617c_omci_olt_identity(agent, olt_vendor, sizeof(olt_vendor),
@@ -758,13 +781,13 @@ static int publish_status(const char *path, const char *starttime,
 	    multicast_vlans, sizeof(multicast_vlans), igmp_vlans, sizeof(igmp_vlans));
 
 	clock_gettime(CLOCK_BOOTTIME, &now);
-	snprintf(temporary, sizeof(temporary), "%s.%ld", path, (long)getpid());
-	stream = open_private_temp(temporary);
-	if (!stream) return -errno;
+	stream = open_memstream(&text, &length);
+	if (!stream)
+		return NULL;
 	if (fprintf(stream, "pid=%ld process_start=%s updated_ms=%llu rx=%llu tx=%llu invalid=%llu paths=%u error=%d session=%llu auth=%u olt=%d olt_vendor=%s olt_equipment=%s olt_version=%s vlans=%s multicast_vlans=%s igmp_vlans=%s last_auth=%u\n",
 	    (long)getpid(), starttime, (unsigned long long)now.tv_sec * 1000 + now.tv_nsec / 1000000,
 	    received, transmitted, invalid,
-	    business->length >= 12 ? business->applied[2] | (unsigned int)business->applied[3] << 8 : 0,
+	    business_path_count(business),
 	    business->error, session, auth, olt_present,
 	    olt_vendor[0] ? olt_vendor : "-",
 	    olt_equipment[0] ? olt_equipment : "-",
@@ -772,28 +795,51 @@ static int publish_status(const char *path, const char *starttime,
 	    unicast_vlans[0] ? unicast_vlans : "-",
 	    multicast_vlans[0] ? multicast_vlans : "-",
 	    igmp_vlans[0] ? igmp_vlans : "-",
-	    last_auth) < 0) error = errno;
+	    last_auth) < 0) {
+		fclose(stream);
+		free(text);
+		return NULL;
+	}
+	if (fclose(stream)) {
+		free(text);
+		return NULL;
+	}
+	return text;
+}
+
+/* Write a complete status document atomically (temp file + rename). */
+static int publish_text(const char *path, const char *text, size_t length)
+{
+	char temporary[512];
+	FILE *stream;
+	int error = 0;
+
+	snprintf(temporary, sizeof(temporary), "%s.%ld", path, (long)getpid());
+	stream = open_private_temp(temporary);
+	if (!stream) return -errno;
+	if (length && fwrite(text, 1, length, stream) != length) error = errno ? errno : EIO;
 	if (fclose(stream) && !error) error = errno;
 	if (!error && rename(temporary, path)) error = errno;
 	if (error) unlink(temporary);
 	return -error;
 }
 
+/* paths_configured() is read once per main-loop iteration so the callback and
+ * the LED/status path share one sysfs read.  The callback signature is fixed. */
+static unsigned int paths_ready_cache;
+
 static int apply_paths(void *context, const uint8_t *paths, size_t length)
 {
 	struct omci_business *business = context;
-	unsigned long long session;
-	unsigned int ready;
 	int result = 0;
 
 	if (!paths || length < 4 || length > PATH_BYTES) {
 		business->error = -EINVAL;
 		return -EINVAL;
 	}
-	ready = paths_configured(&session);
 	if (business->length < 0 || length != (size_t)business->length ||
 	    memcmp(paths, business->applied, length) ||
-	    ((paths[2] || paths[3]) && !ready)) {
+	    ((paths[2] || paths[3]) && !paths_ready_cache)) {
 		result = put_file(PON_SYSFS "itu_paths", paths, length);
 		if (!result) {
 			memcpy(business->applied, paths, length);
@@ -815,8 +861,10 @@ int main(int argc, char **argv)
 	static struct omci_business business;
 	struct omci_observation observation = {};
 	unsigned long long session = 0, previous_session = 0, received = 0, transmitted = 0, invalid = 0;
-	int fd, enabled = 1, result;
-	struct pollfd pollfd;
+	unsigned int auth = 0, last_auth_value = 0;
+	struct pon_led led;
+	struct pon_link_state link_state = {};
+	int fd, event_fd, enabled = 1, result;
 	char starttime[PON_OMCI_STARTTIME_BYTES], mode[32] = "unknown";
 	char detail[PON_OMCI_DETAIL_BYTES];
 	char last_summary[PON_OMCI_MIB_SUMMARY_BYTES] = "";
@@ -877,10 +925,40 @@ int main(int argc, char **argv)
 		perror("OMCI bind"); close(fd); rtl9617c_omci_free(agent); return 1;
 	}
 	setsockopt(fd, SOL_PACKET, PACKET_IGNORE_OUTGOING, &enabled, sizeof(enabled));
-	pollfd = (struct pollfd){.fd = fd, .events = POLLIN};
+	/*
+	 * The PON driver wakes /dev/pon-omci-event whenever data_path or the
+	 * LED inputs (led_state) can have changed, so the loop can sleep until
+	 * an OMCI frame or such a change arrives instead of polling.  The 60s
+	 * timeout is only a ceiling for a wakeup the driver did not deliver.
+	 */
+	event_fd = open(PON_OMCI_EVENT_DEVICE, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+	if (event_fd < 0)
+		syslog(LOG_WARNING, "OMCI event device %s unavailable: %s; falling back to polling",
+		       PON_OMCI_EVENT_DEVICE, strerror(errno));
+	pon_led_init(&led);
+	/*
+	 * The status files no longer need a periodic refresh: their readers only
+	 * care about the content, and the LED state is driven from the same
+	 * process.  Publish when something observable changed; coalesce the
+	 * rx/tx counters so a burst of frames does not rewrite the files once per
+	 * frame.
+	 */
+	unsigned long long last_publish_ms = 0, publish_now_ms;
+	unsigned long long last_session = ~0ULL, last_business = ~0ULL;
+	unsigned long long last_rx = ~0ULL, last_tx = ~0ULL, last_inv = ~0ULL;
+	unsigned int last_auth = ~0U, last_last_auth = ~0U, last_length = ~0U;
+	int last_error = 0x7fffffff;
+	/*
+	 * The MIB only changes when an OMCI frame was committed into it (or the
+	 * PON session restarted, which clears the path mapping).  Between frames
+	 * rtl9617c_omci_paths() rebuilds the same provisioning_snapshot over the
+	 * whole MIB for nothing.
+	 */
+	bool mib_dirty = true;
+	int length = 0;
 	while (running) {
-		paths_configured(&session);
-		int length;
+		unsigned int ready = paths_configured(&session);
+		paths_ready_cache = ready;
 		bool refresh_dump = false;
 		bool mib_committed = false;
 
@@ -896,25 +974,115 @@ int main(int argc, char **argv)
 			snprintf(detail, sizeof(detail), "session=%llu", session);
 			pon_event_append(mode, "omci_session", detail);
 			previous_session = session;
+			mib_dirty = true;
 		}
-		length = rtl9617c_omci_paths(agent, paths, sizeof(paths));
-		if (length < 0) {
-			/* A rejected graph must not leave its previous business mapping active. */
-			static const uint8_t empty[12] = {4, 0, 0, 0, 0, 0, 0, 0, 12};
-			result = business.length ? apply_paths(&business, empty, sizeof(empty)) : 0;
-			if (!result) business.length = 0;
-			business.error = result ? result : length;
-		} else if (length >= 12) apply_paths(&business, paths, length);
-		result = publish_status(PON_OMCI_STATUS, starttime, received, transmitted, invalid,
-			&business, session, rtl9617c_omci_led_auth(agent),
-			rtl9617c_omci_last_auth(agent), agent);
-		if (result) syslog(LOG_ERR, "OMCI status publish failed: %s", strerror(-result));
-		publish_status_json(agent, &observation, starttime, received, transmitted, invalid,
-			&business, session, rtl9617c_omci_led_auth(agent),
-			rtl9617c_omci_last_auth(agent));
-		result = poll(&pollfd, 1, PON_OMCI_POLL_MS);
-		if (result < 0) { if (errno == EINTR) continue; break; }
-		if (!result) continue;
+		if (mib_dirty) {
+			length = rtl9617c_omci_paths(agent, paths, sizeof(paths));
+			if (length < 0) {
+				/* A rejected graph must not leave its previous business mapping active. */
+				static const uint8_t empty[12] = {4, 0, 0, 0, 0, 0, 0, 0, 12};
+				result = business.length ? apply_paths(&business, empty, sizeof(empty)) : 0;
+				if (!result) business.length = 0;
+				business.error = result ? result : length;
+			} else if (length >= 12) apply_paths(&business, paths, length);
+			mib_dirty = false;
+		}
+
+		auth = rtl9617c_omci_led_auth(agent);
+		last_auth_value = rtl9617c_omci_last_auth(agent);
+		if (pon_link_state_read(&link_state))
+			pon_led_refresh(&led, &link_state, auth,
+				business_path_count(&business), business.error, false);
+
+		{
+			struct timespec ts_now;
+			clock_gettime(CLOCK_BOOTTIME, &ts_now);
+			publish_now_ms = (unsigned long long)ts_now.tv_sec * 1000 + ts_now.tv_nsec / 1000000;
+		}
+		unsigned long long business_sig = 0;
+		{
+			/* Cheap content signature of the applied mapping (stable while the line idles). */
+			unsigned int i;
+			for (i = 0; i < (unsigned int)(business.length > 0 ? business.length : 0); i++)
+				business_sig = business_sig * 131 + business.applied[i];
+		}
+		bool led_relevant = session != last_session ||
+			business_sig != last_business || business.length != (int)last_length ||
+			business.error != last_error || auth != last_auth ||
+			last_auth_value != last_last_auth;
+		bool counters_changed = received != last_rx || transmitted != last_tx || invalid != last_inv;
+		bool counters_due = counters_changed &&
+			publish_now_ms - last_publish_ms >= PON_OMCI_PUBLISH_THROTTLE_MS;
+		if (led_relevant || counters_due) {
+			char *document;
+
+			document = render_status(starttime, received, transmitted, invalid,
+				&business, session, auth, last_auth_value, agent);
+			if (document) {
+				result = publish_text(PON_OMCI_STATUS, document, strlen(document));
+				free(document);
+				if (result) syslog(LOG_ERR, "OMCI status publish failed: %s", strerror(-result));
+			}
+			document = render_status_json(agent, &observation, starttime, received, transmitted,
+				invalid, &business, session, auth, last_auth_value);
+			if (document) {
+				publish_text(PON_OMCI_STATUS_JSON, document, strlen(document));
+				free(document);
+			}
+			last_publish_ms = publish_now_ms;
+			last_session = session;
+			last_business = business_sig;
+			last_length = (unsigned int)(business.length > 0 ? business.length : 0);
+			last_error = business.error;
+			last_auth = auth;
+			last_last_auth = last_auth_value;
+			last_rx = received;
+			last_tx = transmitted;
+			last_inv = invalid;
+		}
+		{
+			struct pollfd fds[2] = {
+				{ .fd = fd, .events = POLLIN },
+				{ .fd = event_fd, .events = POLLIN },
+			};
+			int nfds = event_fd >= 0 ? 2 : 1;
+			int timeout = event_fd >= 0 ? PON_OMCI_EVENT_TIMEOUT_MS : PON_OMCI_POLL_MS;
+
+			/*
+			 * If a counter-only publish was throttled this iteration, wake
+			 * up when the throttle window expires so the status file does
+			 * not stay stale until the next unrelated event.
+			 */
+			if (counters_changed && !counters_due) {
+				unsigned long long due = last_publish_ms + PON_OMCI_PUBLISH_THROTTLE_MS;
+				unsigned long long wait = due > publish_now_ms ?
+					due - publish_now_ms : 0;
+
+				if (wait < (unsigned long long)timeout)
+					timeout = (int)wait;
+			}
+
+			result = poll(fds, nfds, timeout);
+			if (result < 0) { if (errno == EINTR) continue; break; }
+			if (!result) continue;
+			if (event_fd >= 0 && (fds[1].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) {
+				/* Drain the event so the next poll sleeps again. */
+				uint32_t event_buf[2];
+				(void)!read(event_fd, event_buf, sizeof(event_buf));
+				if (fds[1].revents & (POLLHUP | POLLERR | POLLNVAL)) {
+					/* The device went away (module unload).  Fall back to
+					 * the 1s poll timeout instead of blocking in recv(). */
+					syslog(LOG_WARNING, "OMCI event device lost; polling data_path again");
+					close(event_fd);
+					event_fd = -1;
+				}
+				/* Re-read data_path/led_state at the top of the loop.  Only skip
+				 * the blocking recv when there is no OMCI frame pending, so a
+				 * frame that arrived together with the event is not delayed. */
+				if (!(fds[0].revents & POLLIN))
+					continue;
+			}
+		}
 		int rx_length = (int)recv(fd, input, sizeof(input), 0);
 		if (rx_length < 0) { if (errno == EINTR || errno == ENETDOWN) continue; break; }
 		received++;
@@ -963,6 +1131,8 @@ int main(int argc, char **argv)
 		length = rtl9617c_omci_dispatch_apply(agent, input, (size_t)rx_length,
 			output, sizeof(output), &backend_result, apply_paths, &business);
 		mib_committed = rtl9617c_omci_take_mib_commit(agent);
+		if (mib_committed)
+			mib_dirty = true;
 		uint8_t loid_auth = 0;
 		if (rtl9617c_omci_take_loid_auth(agent, &loid_auth)) {
 			const char *reason = loid_auth_reason(loid_auth);
@@ -1054,6 +1224,8 @@ int main(int argc, char **argv)
 	}
 	if (running)
 		perror("OMCI transport");
+	if (event_fd >= 0)
+		close(event_fd);
 	if (close(fd))
 		syslog(LOG_WARNING, "OMCI socket close: %s", strerror(errno));
 	rtl9617c_omci_free(agent);

@@ -67,7 +67,7 @@ define Build/Compile
 	$(TARGET_CC) $(TARGET_CPPFLAGS) $(TARGET_CFLAGS) $(PON_CFLAGS) \
 		-DPON_FIRMWARE_VERSION='"$(PKG_VERSION)"' \
 		$(PKG_BUILD_DIR)/pon-oamd.c $(PKG_BUILD_DIR)/pon-oam.c $(PKG_BUILD_DIR)/pon-backend.c \
-		$(PKG_BUILD_DIR)/pon-defaults.c $(PKG_BUILD_DIR)/pon-events.c \
+		$(PKG_BUILD_DIR)/pon-defaults.c $(PKG_BUILD_DIR)/pon-events.c $(PKG_BUILD_DIR)/pon-led.c \
 		$(TARGET_LDFLAGS) -luci -o $(PKG_BUILD_DIR)/pon-oamd
 	$(TARGET_CC) $(TARGET_CPPFLAGS) $(TARGET_CFLAGS) $(PON_CFLAGS) \
 		$(PKG_BUILD_DIR)/pon-identity.c $(PKG_BUILD_DIR)/pon-events.c \
@@ -77,6 +77,7 @@ define Build/Compile
 	$(TARGET_CC) $(TARGET_CPPFLAGS) $(TARGET_CFLAGS) $(PON_CFLAGS) \
 		-DPON_FIRMWARE_VERSION='"$(PKG_VERSION)"' \
 		$(PKG_BUILD_DIR)/pon-omcid.c $(PKG_BUILD_DIR)/pon-defaults.c $(PKG_BUILD_DIR)/pon-events.c \
+		$(PKG_BUILD_DIR)/pon-led.c \
 		$(PKG_BUILD_DIR)/omci/target/$(RTL9617C_RUST_TARGET)/release/librtl9617c_omci.a \
 		$(TARGET_LDFLAGS) -luci -lgcc_s -lpthread -lm -ldl -o $(PKG_BUILD_DIR)/pon-omcid
 endef
@@ -91,11 +92,13 @@ define Package/rtl9617c-pon-control/install
 	$(INSTALL_DIR) $(1)/etc/init.d
 	$(INSTALL_DIR) $(1)/etc/config
 	$(INSTALL_DIR) $(1)/etc/uci-defaults
+	$(INSTALL_DIR) $(1)/etc/hotplug.d/net
 	$(INSTALL_DATA) ./files/etc/config/pon $(1)/etc/config/pon
 	$(INSTALL_BIN) ./files/pon-leds.uc $(1)/usr/share/rtl9617c/pon-leds.uc
 	$(INSTALL_DATA) ./omci/UPSTREAM $(1)/usr/share/rtl9617c/omci-UPSTREAM
 	$(INSTALL_BIN) ./files/etc/init.d/pon $(1)/etc/init.d/pon
 	$(INSTALL_BIN) ./files/etc/init.d/pon-leds $(1)/etc/init.d/pon-leds
+	$(INSTALL_BIN) ./files/etc/hotplug.d/net/20-rtl9617c-wifi-led $(1)/etc/hotplug.d/net/20-rtl9617c-wifi-led
 	$(INSTALL_BIN) ./files/usr/share/rtl9617c/rename-netdevs.uc $(1)/usr/share/rtl9617c/rename-netdevs.uc
 	$(INSTALL_BIN) ./files/etc/uci-defaults/89-rtl9617c-lan-ports $(1)/etc/uci-defaults/89-rtl9617c-lan-ports
 	$(INSTALL_BIN) ./files/etc/uci-defaults/90-rtl9617c-pon-mode $(1)/etc/uci-defaults/90-rtl9617c-pon-mode

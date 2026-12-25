@@ -28,6 +28,7 @@
 #include "pon-config.h"
 #include "pon-defaults.h"
 #include "pon-events.h"
+#include "pon-led.h"
 
 #ifndef PON_FIRMWARE_VERSION
 #error PON_FIRMWARE_VERSION must identify the built firmware
@@ -457,6 +458,8 @@ int main(int argc, char **argv)
 	uint64_t next_information = 0, next_status = 0, auth_result_ms = 0;
 	uint64_t last_received = 0;
 	uint64_t line_epoch = 0;
+	struct pon_led led;
+	struct pon_link_state link_state;
 	static const struct option options[] = {
 		{"interface", required_argument, NULL, 'i'},
 		{"llid-index", required_argument, NULL, 'n'},
@@ -563,6 +566,7 @@ int main(int argc, char **argv)
 	signal(SIGINT, stop);
 	signal(SIGUSR1, toggle_verbose);
 	openlog("pon-oamd", LOG_PID, LOG_DAEMON);
+	pon_led_init(&led);
 	pon_oam_reset(&session);
 	pon_event_append(mode, "oam_start", interface);
 	syslog(LOG_NOTICE, "OAM start mode=%s llid=%u verbose=%u", mode, llid, pon_oam_debug);
@@ -631,6 +635,12 @@ int main(int argc, char **argv)
 			if (ret)
 				syslog(LOG_ERR, "LLID%u status publish failed: %s", llid, strerror(-ret));
 			next_status = now + PON_OAM_STATUS_INTERVAL_MS;
+			/* LED refresh is piggy-backed on the 1s status tick; any real
+			 * state change forces next_status = 0 above. */
+			if (llid == 0 && pon_link_state_read(&link_state))
+				pon_led_refresh(&led, &link_state, 0, 0, 0,
+					session.auth == PON_AUTH_ACCEPTED && online &&
+					pon_oam_discovery_complete(&session));
 		}
 		FD_ZERO(&readable);
 		FD_SET(fd, &readable);

@@ -19,4 +19,9 @@ check:
 	$(CC) $(CFLAGS_COMMON) $(SANITIZERS) oam-flags.c ../src/pon-oam.c -o "$$tmpdir/oam-flags"; \
 	"$$tmpdir/oam-flags"; \
 	$(CC) $(CFLAGS_COMMON) $(SANITIZERS) pon-defaults.c ../src/pon-defaults.c -o "$$tmpdir/pon-defaults"; \
-	"$$tmpdir/pon-defaults"
+	"$$tmpdir/pon-defaults"; \
+	$(CC) $(CFLAGS_COMMON) $(SANITIZERS) \
+		-DPON_LED_SYSFS_PREFIX='"/tmp/pon-led-test/pon/"' \
+		-DPON_LED_CLASS_PREFIX='"/tmp/pon-led-test/leds/"' \
+		pon-led.c ../src/pon-led.c -o "$$tmpdir/pon-led"; \
+	"$$tmpdir/pon-led"
